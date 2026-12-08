@@ -163,9 +163,24 @@ class PhaseAwareTelegramWriteAdapter(TelegramWriteAdapter):
 
         async def operation(client: TelegramClientProtocol, cross: Callable[[], None]) -> WriteReceipt:
             entity = await self._resolve(client, target)
-            reply_id = await self._validate_reply(client, entity, reply_to_message_id)
-            cross()
-            msg = await client.send_message(entity, text, reply_to=reply_id)
+            reply_id, quoted = await self._reply_target(client, entity, reply_to_message_id)
+            header = getattr(quoted, 'reply_to', None)
+            topic = None
+            if getattr(entity, 'forum', False) and getattr(header, 'forum_topic', False):
+                topic = getattr(header, 'reply_to_top_id', None) or getattr(header, 'reply_to_msg_id', None)
+            if topic and topic not in (1, reply_id):
+                from telethon.tl.functions.messages import SendMessageRequest
+                from telethon.tl.types import InputReplyToMessage
+                from telethon.utils import get_input_peer
+
+                peer = get_input_peer(entity)
+                request = SendMessageRequest(peer=peer, message=text,
+                    reply_to=InputReplyToMessage(reply_to_msg_id=reply_id, top_msg_id=topic))
+                cross()
+                msg = client._get_response_message(request, await client(request), peer)
+            else:
+                cross()
+                msg = await client.send_message(entity, text, reply_to=reply_id)
             return WriteReceipt("REPLY", (_message_id(msg),), _entity_id(entity), 1)
 
         return await self._with_client_phase(operation)
@@ -247,13 +262,18 @@ class PhaseAwareTelegramWriteAdapter(TelegramWriteAdapter):
             if not all(_snapshot_still_matches(proof) for proof in proofs):
                 raise TelegramContractError("invalid_file_reference", status=409)
             cross()
-            sent = await client.send_file(
-                entity,
-                [proof.stream for proof in proofs],
-                caption=caption or None,
-                reply_to=reply_id,
-                voice_note=bool(voice_note),
-            )
+            if len(proofs) == 1:
+                # Telethon routes even a one-element list through its album API,
+                # where the voice_note argument is ignored.
+                proof = proofs[0]
+                sent = await client.send_file(
+                    entity, proof.stream, file_size=proof.size, caption=caption or None,
+                    reply_to=reply_id, voice_note=voice_note,
+                )
+            else:
+                sent = await client.send_file(
+                    entity, [proof.stream for proof in proofs], caption=caption or None, reply_to=reply_id,
+                )
             out = sent if isinstance(sent, list) else [sent]
             if len(out) != len(proofs) or any(row is None for row in out):
                 raise TelegramContractError("telegram_invalid_receipt", status=502)

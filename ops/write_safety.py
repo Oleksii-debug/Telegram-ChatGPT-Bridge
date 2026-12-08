@@ -46,6 +46,8 @@ class WriteAction(str, Enum):
     SEND = "SEND"
     REPLY = "REPLY"
     EDIT = "EDIT"
+    DELETE = "DELETE"
+    MANAGE = "MANAGE"
     FORWARD = "FORWARD"
     SEND_FILES = "SEND_FILES"
 
@@ -123,6 +125,44 @@ def normalize_write_payload(action: WriteAction | str, payload: Mapping[str, Any
         raise WriteSafetyError("unsupported_write_action", status=400) from exc
     if not isinstance(payload, Mapping):
         raise WriteSafetyError("invalid_write_payload", status=400)
+
+    if action_e is WriteAction.MANAGE:
+        operation = payload.get("operation")
+        arguments = payload.get("arguments")
+        fingerprint = _require_hash(payload.get("expected_sha256"), "invalid_management_preview")
+        if (not isinstance(operation, str) or not re.fullmatch(r"[a-z_]{3,32}", operation) or
+                not isinstance(arguments, dict) or len(arguments) > 8 or any(
+                    not isinstance(key, str) or not re.fullmatch(r"[a-z_]{2,32}", key)
+                    or not isinstance(value, str) or len(value) > 512
+                    for key, value in arguments.items())):
+            raise WriteSafetyError("invalid_management_preview", status=400)
+        return {"operation": operation, "arguments": dict(arguments), "expected_sha256": fingerprint}
+
+    if action_e is WriteAction.DELETE:
+        target = _safe_id(payload.get("target"), "target_required", max_len=20)
+        topic_id = payload.get("topic_id")
+        scope = payload.get("scope")
+        if not re.fullmatch(r"-?[1-9][0-9]{0,18}", target) or abs(int(target)) > 2**63 - 1:
+            raise WriteSafetyError("invalid_target", status=400)
+        if topic_id is not None and (type(topic_id) is not int or not 1 <= topic_id <= 2**31 - 1):
+            raise WriteSafetyError("invalid_topic_id", status=400)
+        if scope not in ("for_me", "for_everyone"):
+            raise WriteSafetyError("delete_scope_required", status=400)
+        if "message_ids" in payload:
+            ids = payload["message_ids"]
+            if ("message_id" in payload or not isinstance(ids, list) or not 2 <= len(ids) <= 5000
+                    or any(type(mid) is not int or not 1 <= mid <= 2**31 - 1 for mid in ids)
+                    or ids != sorted(set(ids))):
+                raise WriteSafetyError("invalid_message_ids", status=400)
+            fingerprint = _require_hash(payload.get("expected_batch_sha256"), "invalid_delete_message_fingerprint")
+            return {"target": target, "message_ids": ids, "topic_id": topic_id, "scope": scope,
+                    "expected_batch_sha256": fingerprint}
+        message_id = payload.get("message_id")
+        if type(message_id) is not int or not 1 <= message_id <= 2**31 - 1:
+            raise WriteSafetyError("invalid_message_ids", status=400)
+        fingerprint = _require_hash(payload.get("expected_message_sha256"), "invalid_delete_message_fingerprint")
+        return {"target": target, "message_id": message_id, "topic_id": topic_id, "scope": scope,
+                "expected_message_sha256": fingerprint}
 
     if action_e in {WriteAction.SEND, WriteAction.REPLY, WriteAction.EDIT}:
         target = _safe_id(payload.get("target"), "target_required", max_len=256)

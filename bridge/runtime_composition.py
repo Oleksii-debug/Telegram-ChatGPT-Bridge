@@ -22,6 +22,7 @@ from .runtime import (
     _private_directory,
     _raw_telethon_factory,
     load_private_telegram_references,
+    PrivateTelegramReferences,
 )
 from .upload_snapshot import UploadFileIdentity, open_verified_upload_batch
 
@@ -52,10 +53,18 @@ def _snapshot_factory(store: Any, identities: tuple[Mapping[str, Any], ...]) -> 
     return open_verified_upload_batch(store, tuple(converted))
 
 
-def build_production_application_from_env() -> PhaseAwareUnifiedBridgeApplication:
+def build_production_application_from_env(*, writer_class=PhaseAwareTelegramWriteAdapter) -> PhaseAwareUnifiedBridgeApplication:
     """Build the strongest reviewed non-live runtime composition from env refs."""
 
     read_config = ReadAppConfig.from_env()
+    refs = load_private_telegram_references() if read_config.private_root is not None else None
+    return build_production_application(read_config, refs, writer_class=writer_class)
+
+
+def build_production_application(
+    read_config: ReadAppConfig, refs: PrivateTelegramReferences | None, *, writer_class=PhaseAwareTelegramWriteAdapter,
+) -> PhaseAwareUnifiedBridgeApplication:
+    """Build an isolated runtime for one profile using explicit credentials."""
     if read_config.private_root is None:
         # No private state means no write store, persistent rate limiter, audit
         # leaf, file registry or Telegram session.  Keep every protected feature
@@ -85,7 +94,6 @@ def build_production_application_from_env() -> PhaseAwareUnifiedBridgeApplicatio
     # no callback and therefore no Telegram effect can occur during startup.
     reliable_store.recover_on_startup()
 
-    refs = load_private_telegram_references()
     backend: Any = UnavailableReadBackend()
     writer: PhaseAwareTelegramWriteAdapter | None = None
     if refs is not None:
@@ -112,7 +120,7 @@ def build_production_application_from_env() -> PhaseAwareUnifiedBridgeApplicatio
                 flood_wait_cap_seconds=flood_cap,
             ),
         )
-        writer = PhaseAwareTelegramWriteAdapter(
+        writer = writer_class(
             TelegramRuntimeConfig(
                 application_id_ref=refs.application_id_ref,
                 application_hash_ref=refs.application_hash_ref,
@@ -156,4 +164,4 @@ def build_production_application_from_env() -> PhaseAwareUnifiedBridgeApplicatio
     )
 
 
-__all__ = ["build_production_application_from_env"]
+__all__ = ["build_production_application", "build_production_application_from_env"]
